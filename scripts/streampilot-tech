@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Manage the optional export-capable StreamPilot login on a gateway."""
+import argparse
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import sqlite3
+import sys
+import tempfile
+import warnings
+
+BASE = Path("/var/lib/streampilot")
+CONFIG = Path("/etc/streampilot/instances")
+LOCK = Path("/run/lock/streampilot-create.lock")
+KEYS = ("SP_TECH_USER", "SP_TECH_PASSWORD")
+
+
+def environment(port):
+    env = CONFIG / f"{port}.env"
+    if not 61000 <= port <= 61099 or not env.is_file():
+        raise ValueError("No managed instance on that port.")
+    return env
+
+
+def settings(env):
+    result = {}
+    for line in env.read_text().splitlines():
+        match = re.match(r"^\s*(SP_TECH_USER|SP_TECH_PASSWORD|SP_VIEWER_USER)\s*=(.*)$", line)
+        if match:
+            parts = shlex.split(match.group(2), comments=False, posix=True)
+            if len(parts) > 1:
+                raise ValueError("Unsupported account settings format; inspect the environment file.")
+            result[match.group(1)] = parts[0] if parts else ""
+    return result
+
+
+def save_tech(port, password=None):
+    env = environment(port)
+    if password is not None:
+        if len(password) < 12 or not password.isprintable():
+            raise ValueError("Tech password must contain at least 12 printable characters.")
+        source = (BASE / str(port) / "streampilot" / "server.py").read_text()
+        if ("def _is_tech():" not in source or
+                source.count("@require_login(tech_export=True)") != 3 or
+                "tech_export and _is_tech()" not in source):
+            raise ValueError("This instance does not have the recognized tech authorization code.")
+    with LOCK.open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if password is not None:
+            if settings(env).get("SP_VIEWER_USER", "").strip() == "tech":
+                raise ValueError("The viewer username is already tech; choose a different viewer username first.")
+            db = (BASE / str(port) / "mini.db").resolve()
+            with sqlite3.connect(f"{db.as_uri()}?mode=ro", uri=True) as conn:
+                row = conn.execute("SELECT username FROM auth_credentials WHERE id=1").fetchone()
+            if row and row[0] == "tech":
+                raise ValueError("The admin username is already tech.")
+        metadata = env.stat()
+        lines = [line for line in env.read_text().splitlines()
+                 if not re.match(r"^\s*(SP_TECH_USER|SP_TECH_PASSWORD)\s*=", line)]
+        if password is not None:
+            lines.extend(('SP_TECH_USER="tech"', f"SP_TECH_PASSWORD={json.dumps(password, ensure_ascii=False)}"))
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", dir=env.parent, delete=False) as handle:
+                temporary = Path(handle.name)
+                os.fchmod(handle.fileno(), metadata.st_mode & 0o777)
+                os.fchown(handle.fileno(), metadata.st_uid, metadata.st_gid)
+                handle.write("\n".join(lines) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, env)
+            directory = os.open(env.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink()
+    print("Tech settings saved. Restart the instance when safe; no restart was performed.")
+
+
+def menu(port):
+    env = environment(port)
+    while True:
+        current = settings(env)
+        configured = all(current.get(key) for key in KEYS)
+        print(f"\nTech login for {port}: {'configured' if configured else 'not configured'} (saved settings)")
+        print("1) Show saved tech login (displays password)")
+        print("2) Set or replace tech password")
+        print("3) Disable tech login")
+        print("Q) Return")
+        choice = input("Choose an option: ").strip().lower()
+        if choice in ("q", "0"):
+            return
+        if choice == "1":
+            if configured:
+                print(f"Username: {current['SP_TECH_USER']}")
+                print(f"Password: {current['SP_TECH_PASSWORD']}")
+            else:
+                print("No complete tech login is saved.")
+        elif choice == "2":
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                try:
+                    password = getpass.getpass("Tech password (minimum 12 characters): ")
+                    if password != getpass.getpass("Confirm tech password: "):
+                        raise ValueError("Passwords do not match.")
+                except getpass.GetPassWarning as error:
+                    raise ValueError("A terminal with hidden password input is required.") from error
+            save_tech(port, password)
+        elif choice == "3":
+            if input("Disable tech login? Type yes to confirm: ").strip().lower() == "yes":
+                save_tech(port)
+        else:
+            print("Invalid choice.", file=sys.stderr)
+
+
+def main():
+    if os.geteuid() != 0:
+        raise ValueError("Run as root: sudo streampilot-tech PORT")
+    parser = argparse.ArgumentParser(description="Manage a StreamPilot tech login")
+    parser.add_argument("port", type=int)
+    menu(parser.parse_args().port)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, sqlite3.Error) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
+    except (EOFError, KeyboardInterrupt):
+        print("\nCancelled.", file=sys.stderr)
+        sys.exit(130)

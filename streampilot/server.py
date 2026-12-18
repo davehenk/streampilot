@@ -63,6 +63,7 @@ class BackgroundPoller:
         self.last_cycle_at = 0
         self.last_error = None
         self.age_history = {}  # host -> deque[(ts, age_sec)]
+        self.viewer_snapshots = {}
         self.age_window_sec = 120
         self.slack_seen = {}          # host -> deque of log fingerprints
         self.slack_seen_max = 4000
@@ -269,6 +270,8 @@ class BackgroundPoller:
                     cur = conn.execute("SELECT id,name,protocol,host,port,api_path,token FROM devices")
                     rows = cur.fetchall()
 
+                self.viewer_snapshots = {row[0]: self.viewer_snapshots[row[0]]
+                                         for row in rows if row[0] in self.viewer_snapshots}
                 for row in rows:
                     try:
                         did, name, protocol, host, port, api_path, token = row
@@ -280,6 +283,11 @@ class BackgroundPoller:
                             p = 8896
                         base = f"{protocol}://{host}:{p}"
                         ok, payload = fetch_streamhub(base, token or None, timeout=5)
+                        self.viewer_snapshots[did] = {
+                            "ok": ok,
+                            "payload": _viewer_streamhub_snapshot(payload) if ok else "Device unavailable",
+                            "timestamp": int(time.time() * 1000),
+                        }
                         # Always observe, even if not ok (logger can decide)
                         try:
                             device_id = (payload.get('characteristics') or {}).get('identifier') \
@@ -719,11 +727,22 @@ def _init_db():
             ended_at    TEXT NOT NULL,
             created_at  TEXT
         )""")
+    for table, field, definition in (
+        ('srt_report_session', 'tz_offset', 'INTEGER DEFAULT 0'),
+        ('srt_connection_sample', 'srt_version', 'TEXT'),
+        ('live_sample', 'rx_percent_lost', 'INTEGER'),
+        ('live_sample', 'rx_lost_nb_packets', 'INTEGER'),
+    ):
+        if field not in {row[1] for row in conn.execute(f'PRAGMA table_info({table})')}:
+            conn.execute(f'ALTER TABLE {table} ADD COLUMN {field} {definition}')
     conn.commit()
     conn.close()
 
 
 def connect_db():
+    if _is_viewer():
+        return sqlite3.connect(f'{DB_PATH.resolve().as_uri()}?mode=ro', uri=True,
+                               check_same_thread=False, isolation_level=None, timeout=5.0)
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False, isolation_level=None, timeout=5.0)
     conn.execute("PRAGMA journal_mode=WAL;")
@@ -811,7 +830,11 @@ def _persist_logs(host: str, entries: list):
                 pass
 
 def _is_viewer():
-    return getattr(cherrypy, 'session', {}).get('role') == 'viewer'
+    return getattr(cherrypy, 'session', {}).get('role') in ('viewer', 'tech')
+
+
+def _is_tech():
+    return getattr(cherrypy, 'session', {}).get('role') == 'tech'
 
 
 def render(tpl, **ctx):
@@ -901,7 +924,10 @@ def current_user():
         pass
     return None
 
-def require_login(fn):
+def require_login(fn=None, *, viewer_read=False, tech_export=False):
+    if fn is None:
+        return functools.partial(require_login, viewer_read=viewer_read, tech_export=tech_export)
+
     @functools.wraps(fn)
     def _wrap(*args, **kwargs):
         try:
@@ -911,8 +937,79 @@ def require_login(fn):
             raise
         except Exception:
             raise cherrypy.HTTPRedirect('/login')
+        if _is_viewer():
+            allowed = viewer_read or (tech_export and _is_tech())
+            if not allowed or cherrypy.request.method not in ('GET', 'HEAD'):
+                raise cherrypy.HTTPError(403, 'Restricted access is read-only')
         return fn(*args, **kwargs)
     return _wrap
+
+
+def _monitor_fields(value, keys):
+    return {key: value[key] for key in keys.split()
+            if isinstance(value, dict) and key in value
+            and type(value[key]) in (str, bool, int, float, type(None))}
+
+
+def _viewer_streamhub_snapshot(payload):
+    if not isinstance(payload, dict):
+        return {}
+    inputs = {}
+    raw_inputs = payload.get('inputs')
+    raw_inputs = raw_inputs if isinstance(raw_inputs, dict) else {}
+    for key, value in raw_inputs.items():
+        if not str(key).isdecimal() or not isinstance(value, dict):
+            continue
+        item = _monitor_fields(value, 'protocol status identifier family_name format video_format '
+                               'latitude longitude data_consumed total_data')
+        links = value.get('links')
+        links = links if isinstance(links, dict) else {}
+        item['links'] = _monitor_fields(links, 'total_links total_rx_bitrate_from_links total_tx_bitrate_from_links')
+        item['links'].update({
+            name: _monitor_fields(link, 'name rx_bitrate rtt owdR rx_percent_lost rx_lost_nb_packets')
+            for name, link in links.items() if isinstance(link, dict)
+        })
+        stats = value.get('streamStats') or value.get('stream_stats') or value.get('stats') or {}
+        stats = stats if isinstance(stats, dict) else {}
+        item['streamStats'] = {
+            kind: [_monitor_fields(row, 'rx_lost_packets') for row in stats.get(kind, []) if isinstance(row, dict)]
+            for kind in ('video', 'mpegts-up') if isinstance(stats.get(kind), list)
+        }
+        inputs[key] = item
+    return {
+        'characteristics': _monitor_fields(payload.get('characteristics'), 'identifier Identifier'),
+        'inputs': inputs,
+    }
+
+
+def _viewer_gateway_snapshot(route, stats):
+    def endpoint(value):
+        if not isinstance(value, dict):
+            return {}
+        data = _monitor_fields(value, 'id name label address port protocol mode state elapsedRunningTime '
+                               'bitrate usedBandwidth sendRate numPackets signalLosses srt_version '
+                               'srtLatency srtNegotiatedLatency srtConnectionLimit srtDroppedPackets '
+                               'srtRejectedCount srtRoundTripTime srtPacketLossRate srtBufferLevel '
+                               'srtEncryption srtCryptoMode srtNumLostPackages srtNumLostPackets '
+                               'srtRetransmitRate srtUnrecoveredPackets srtVersion srtCurrentBandwidth '
+                               'srtEstimatedBandwidth summaryStatusDetails')
+        for key in ('connections', 'clientsStat'):
+            if isinstance(value.get(key), list):
+                data[key] = [endpoint(item) for item in value[key] if isinstance(item, dict)]
+        return data
+
+    def view(value):
+        if not isinstance(value, dict):
+            return {}
+        data = _monitor_fields(value, 'id name state elapsedRunningTime total_bitrate_mbps')
+        data['source'] = endpoint(value.get('source') or {})
+        destinations = value.get('destinations')
+        data['destinations'] = [endpoint(item) for item in destinations] if isinstance(destinations, list) else []
+        return data
+
+    return {'ok': True, 'stats': {'route': view(stats.get('route') if isinstance(stats, dict) else {})},
+            'config': view(route)}
+
 
 def slow(th=0.25):  # log > 250 ms
     def deco(fn):
@@ -948,6 +1045,7 @@ class SRTGatewayPoller:
         self._slack_initialized: set = set()
         self.alert_state: dict = {}
         self.last_payloads: dict = {}  # host -> {route_id -> normalized}
+        self.viewer_snapshots = {}
         self.age_history: dict = {}    # host -> deque[(ts, age_sec)]
 
     def start(self):
@@ -1085,15 +1183,18 @@ class SRTGatewayPoller:
 
         ts = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime())
         normalized = {}
+        viewer_snapshots = {}
         for route in routes:
             route_id = route.get('id', '')
             ok_s, stats = fetch_route_stats(base, sid, gw_id, route_id)
             payload = normalize_route(route, stats if ok_s else {})
             normalized[route_id] = payload
+            viewer_snapshots[route_id] = _viewer_gateway_snapshot(route, stats if ok_s else {})
             self._persist_sample(host, ts, payload)
             self._track_session(host, ts, payload)
 
         self.last_payloads[host] = normalized
+        self.viewer_snapshots[host] = viewer_snapshots
         self._update_age_history(host)
 
         # Slack alerts
@@ -1471,10 +1572,15 @@ class App:
         username = username.strip()
         viewer_user = (os.getenv('SP_VIEWER_USER') or '').strip()
         viewer_pass = os.getenv('SP_VIEWER_PASSWORD') or ''
+        tech_user = (os.getenv('SP_TECH_USER') or '').strip()
+        tech_pass = os.getenv('SP_TECH_PASSWORD') or ''
         if username == expected_user and password == expected_pass:
             role = 'admin'
         elif viewer_user and viewer_pass and username == viewer_user and password == viewer_pass:
             role = 'viewer'
+        elif (tech_user and tech_pass and tech_user not in (expected_user, viewer_user)
+              and username == tech_user and password == tech_pass):
+            role = 'tech'
         else:
             raise cherrypy.HTTPRedirect('/login?msg=error')
         cherrypy.session['username'] = username
@@ -1484,7 +1590,7 @@ class App:
 
     # ── SRT Gateway endpoints ─────────────────────────────────────────────────
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_dashboard(self):
         import json as _j
@@ -1544,12 +1650,12 @@ class App:
                       page_title="SRT Gateway", user=current_user(),
                       srt_retention_days=int(os.getenv('SRT_RETENTION_DAYS') or 30))
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_route(self, host=None, route_id=None, tab=None, msg=None):
         import json as _j
         if not host or not route_id:
-            raise cherrypy.HTTPRedirect("/devices")
+            raise cherrypy.HTTPRedirect("/gateway_dashboard" if _is_viewer() else "/devices")
         payload = {}
         if SRT_POLLER:
             payload = (SRT_POLLER.last_payloads.get(host) or {}).get(route_id, {})
@@ -1620,7 +1726,7 @@ class App:
                 c.execute("DELETE FROM srt_gateway_device WHERE id=?", (id,))
         raise cherrypy.HTTPRedirect("/devices")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_events(self, host=None, route_id=None, limit='20'):
         import json as _j
@@ -1647,7 +1753,7 @@ class App:
         events = [{"ts": r[0], "route": r[1], "type": r[2], "detail": r[3], "ip": r[4] or ""} for r in rows]
         return _j.dumps({"ok": True, "events": events}).encode("utf-8")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_logs(self, host=None, msg=None):
         import html as _h
@@ -1699,6 +1805,7 @@ class App:
                 + '<button class="btn btn-sm btn-outline-danger">Delete</button>'
                 + '</form></td></tr>'
             )
+        is_viewer = _is_viewer()
         # Group by day with dividers
         items = []
         current_day = None
@@ -1731,12 +1838,12 @@ class App:
                 + esc(dev_host) + '&route_id=' + esc(route_id) + '">Events</a>'
                 + '<a class="btn btn-sm btn-outline-dark me-1" href="/gateway_logs_pdf?host='
                 + esc(dev_host) + '&route_id=' + esc(route_id) + '" target="_blank">PDF</a>'
-                + '<form method="post" action="/gateway_logs_delete" class="d-inline"'
-                + ' onsubmit="return confirm(\'Delete all logs for this route?\')">' 
+                + ('' if is_viewer else '<form method="post" action="/gateway_logs_delete" class="d-inline"'
+                + ' onsubmit="return confirm(\'Delete all logs for this route?\')">'
                 + '<input type="hidden" name="host" value="' + esc(dev_host) + '">'
                 + '<input type="hidden" name="route_id" value="' + esc(route_id) + '">'
                 + '<button class="btn btn-sm btn-outline-danger">Delete</button>'
-                + '</form></td></tr>'
+                + '</form>') + '</td></tr>'
             )
         tbody = ''.join(items) if items else '<tr><td colspan="7" class="text-muted text-center p-4">No route history yet.</td></tr>'
         msg_html2 = ('<div class="alert alert-info">' + esc(msg) + '</div>') if msg else ''
@@ -1773,7 +1880,7 @@ class App:
         cherrypy.response.headers['Content-Type'] = 'text/html; charset=utf-8'
         return html_body.encode('utf-8')
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_logs_route(self, host=None, route_id=None, page='1'):
         import html as _h
@@ -1915,7 +2022,7 @@ class App:
                               (host, route_id))
         raise cherrypy.HTTPRedirect('/gateway_logs?msg=Logs+deleted')
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_logs_pdf(self, host=None, route_id=None, tz_offset=None):
         import html as _h, time as _t
@@ -2164,7 +2271,7 @@ class App:
             result["error"] = str(e)
         return _j.dumps(result, indent=2).encode("utf-8")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_route_stats(self, host=None, route_id=None):
         """Return full raw statistics for one route directly from the gateway API."""
@@ -2172,6 +2279,9 @@ class App:
         cherrypy.response.headers["Content-Type"] = "application/json; charset=utf-8"
         if not host or not route_id:
             return b'{"ok":false,"error":"missing host or route_id"}'
+        if _is_viewer():
+            snapshots = SRT_POLLER.viewer_snapshots.get(host, {}) if SRT_POLLER else {}
+            return _j.dumps(snapshots.get(route_id, {"ok": False, "error": "No cached route data"})).encode("utf-8")
         try:
             with connect_db() as c:
                 row = c.execute(
@@ -2207,7 +2317,7 @@ class App:
         except Exception as e:
             return _j.dumps({"ok": False, "error": str(e)}).encode("utf-8")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_data(self, host=None):
         import json as _j
@@ -2216,7 +2326,7 @@ class App:
         if not host or not SRT_POLLER:
             return b'{"ok":false}'
         routes = SRT_POLLER.last_payloads.get(host, {})
-        route_list = list(routes.values())
+        route_list = [dict(route) for route in routes.values()]
         # Enrich each route with oldest_sample_days for retention badge
         try:
             with connect_db() as c:
@@ -2399,7 +2509,7 @@ class App:
         out = '\n'.join(lines) + '\n'
         cherrypy.response.headers['Content-Type'] = 'text/plain; version=0.0.4; charset=utf-8'
         return out.encode('utf-8')
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     @slow(0.25)
     def health(self):
@@ -2557,7 +2667,7 @@ class App:
             f'<div><strong>Poller:</strong> ' + ("<span class=\"badge text-bg-success\">running</span>" if running else "<span class=\"badge text-bg-danger\">stopped</span>") + '</div>',
             f'<div><strong>Interval:</strong> {esc(interval)} s</div>',
             f'<div><strong>Last cycle:</strong> {esc(last_cycle_secs)} s ago</div>',
-            (f'<div class="text-danger"><strong>Last error:</strong> {esc(last_error)}</div>' if last_error else ''),
+            (f'<div class="text-danger"><strong>Last error:</strong> {esc(last_error)}</div>' if last_error and not _is_viewer() else ''),
             '<div class="form-check ms-auto">',
             '  <input class="form-check-input" type="checkbox" id="auto" checked>',
             '  <label class="form-check-label" for="auto">Auto-refresh (10s)</label>',
@@ -2586,7 +2696,8 @@ class App:
                 body.append(f'<td>{spark_svg(host)}</td>')
                 body.append(f'<td>{esc(active)}</td>')
                 body.append('<td>')
-                body.append(f'<a class="btn btn-sm btn-outline-primary" href="/data?id={did}">Ping /data</a>')
+                if not _is_viewer():
+                    body.append(f'<a class="btn btn-sm btn-outline-primary" href="/data?id={did}">Ping /data</a>')
                 body.append('</td>')
                 body.append('</tr>')
         else:
@@ -2634,7 +2745,8 @@ class App:
             body.append(f'<td>{spark_svg(gwhost, srt=True)}</td>')
             body.append(f'<td>{esc(gw_running_routes)} route(s) running</td>')
             body.append('<td>')
-            body.append(f'<a class="btn btn-sm btn-outline-primary" href="/gateway_data_raw?host={gwhost}">Ping /data</a>')
+            if not _is_viewer():
+                body.append(f'<a class="btn btn-sm btn-outline-primary" href="/gateway_data_raw?host={gwhost}">Ping /data</a>')
             body.append('</td>')
             body.append('</tr>')
         body.extend(['</tbody></table></div>',
@@ -2683,7 +2795,7 @@ class App:
             },
             "devices": devices
         }, ensure_ascii=False).encode('utf-8')
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     @slow(0.25)
     def index(self):
@@ -2744,11 +2856,18 @@ class App:
                 db.execute("DELETE FROM devices WHERE id=?", (id,))
         raise cherrypy.HTTPRedirect("/devices")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     @slow(0.25)
     def data(self, id=None, session_id=None, host=None):
         cherrypy.response.headers["Content-Type"] = "application/json; charset=utf-8"
+        if _is_viewer():
+            try:
+                device_id = int(id)
+            except (TypeError, ValueError):
+                raise cherrypy.HTTPError(400, 'A device ID is required')
+            snapshot = POLLER.viewer_snapshots.get(device_id) if POLLER else None
+            return json.dumps(snapshot or {"ok": False, "payload": "No cached device data"}).encode("utf-8")
         # Accept either device id (id), a session_id (resolve to device host -> device id), or a host name directly
         dev_id = None
         if id not in (None, ""):
@@ -2798,7 +2917,6 @@ class App:
         # Pour StreamHub “ancien probe”, on tape la racine + ?api_key=
         base = f"{d['protocol']}://{d['host']}:{d['port']}"
         ok, payload = fetch_streamhub(base, d.get("token") or None, timeout=5)
-        import json
         
         # Observe payload for live logging
         try:
@@ -2836,9 +2954,17 @@ class App:
             } for r in rows]
         return json.dumps({"ok": True, "sessions": out}).encode("utf-8")
 
-    @require_login
+    @require_login(tech_export=True)
     @cherrypy.expose
     def log_download(self, session_id=None, tz_offset=None):
+        return self._session_data(session_id, tz_offset, download=True)
+
+    @require_login(viewer_read=True)
+    @cherrypy.expose
+    def session_samples(self, session_id=None):
+        return self._session_data(session_id)
+
+    def _session_data(self, session_id, tz_offset=None, *, download=False):
         cherrypy.response.headers["Content-Type"] = "application/json; charset=utf-8"
         if not session_id:
             return b'{"ok": false, "error":"missing session_id"}'
@@ -2861,16 +2987,6 @@ class App:
                 return None
             return (dt - _tdl(minutes=tz_min)).isoformat()
         with connect_db() as c:
-            # Ensure 'title' column exists (migration-safe)
-            cols = {r[1] for r in c.execute("PRAGMA table_info(live_session)").fetchall()}
-            if 'title' not in cols:
-                c.execute("ALTER TABLE live_session ADD COLUMN title TEXT")
-            # Ensure new columns exist (migration-safe)
-            cols = {r[1] for r in c.execute("PRAGMA table_info(live_sample)").fetchall()}
-            if 'rx_percent_lost' not in cols:
-                c.execute("ALTER TABLE live_sample ADD COLUMN rx_percent_lost INTEGER")
-            if 'rx_lost_nb_packets' not in cols:
-                c.execute("ALTER TABLE live_sample ADD COLUMN rx_lost_nb_packets INTEGER")
             s = c.execute("SELECT id, device_id, device_host, input_key, input_index, input_identifier, input_display_name, started_at, ended_at, title FROM live_session WHERE id=?", (sid,)).fetchone()
             if not s:
                 return b'{"ok": false, "error":"session_not_found"}'
@@ -2926,6 +3042,9 @@ class App:
             for k in ordered_keys:
                 by_ts[k]["ts_local"] = _to_local(by_ts[k].get("ts"))
         payload["samples"] = [by_ts[k] for k in ordered_keys]
+        if not download:
+            return json.dumps({"session": {"ended_at": s[8]}, "samples": payload["samples"]},
+                              ensure_ascii=False, separators=(',', ':')).encode("utf-8")
         try:
             ts_sc = s[7][:19].replace("T"," ") if s[7] else ""
             ts_ec = s[8][:19].replace("T"," ") if s[8] else ""
@@ -2945,17 +3064,13 @@ class App:
 
 
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def logs_ui(self, msg=None):
         # Simple HTML page to list sessions and offer downloads/purge
         import sqlite3, html
         is_viewer = _is_viewer()
         with connect_db() as c:
-            # Ensure 'title' column exists (migration-safe)
-            cols = {r[1] for r in c.execute("PRAGMA table_info(live_session)").fetchall()}
-            if 'title' not in cols:
-                c.execute("ALTER TABLE live_session ADD COLUMN title TEXT")
             rows = c.execute("""
                 SELECT id, device_id, device_host, input_key, input_index,
                        input_identifier, input_display_name, started_at, ended_at, title
@@ -3014,18 +3129,27 @@ class App:
 
             admin_buttons = ''
             delete_btn = ''
-            if not is_viewer:
+            if not is_viewer or _is_tech():
                 admin_buttons = f"""
                 <a class="btn btn-sm btn-outline-primary" href="/log_download?session_id={sid}" download="session_{sid}.json">JSON</a>
                 <a class="btn btn-sm btn-outline-secondary ms-1" href="/log_download_csv?session_id={sid}">CSV</a>
                 <a class="btn btn-sm btn-outline-success ms-1" href="/log_download_geojson?session_id={sid}">GeoJSON</a>
                 """
+            if not is_viewer:
                 delete_btn = f"""
                 <form class="d-inline ms-1" method="post" action="/log_delete" onsubmit="return confirm('Delete this session?');">
                   <input type="hidden" name="session_id" value="{sid}">
                   <button class="btn btn-sm btn-danger" type="submit">Delete</button>
                 </form>"""
 
+            title_cell = esc(title)
+            if not is_viewer:
+                title_cell = f"""
+                <form class="d-flex" method="post" action="/log_rename">
+                  <input type="hidden" name="session_id" value="{sid}">
+                  <input class="form-control form-control-sm me-1" type="text" name="title" placeholder="Session name" value="{esc(title)}" />
+                  <button class="btn btn-sm btn-outline-success" type="submit">Save</button>
+                </form>"""
             items.append(f"""
             <tr class="session-row">
               <td>{sid}</td>
@@ -3036,13 +3160,7 @@ class App:
               <td>{esc(disp)}</td>
               <td class="local-ts session-start" data-utc="{esc(start) if start else ''}"></td>
               <td>{esc(dur_txt)}</td>
-              <td>
-                <form class="d-flex" method="post" action="/log_rename">
-                  <input type="hidden" name="session_id" value="{sid}">
-                  <input class="form-control form-control-sm me-1" type="text" name="title" placeholder="Session name" value="{esc(title)}" />
-                  <button class="btn btn-sm btn-outline-success" type="submit">Save</button>
-                </form>
-              </td>
+              <td>{title_cell}</td>
               <td class="local-ts" data-utc="{esc(end) if end else ''}"></td>
               <td>
                 {admin_buttons}
@@ -3156,7 +3274,7 @@ class App:
         cherrypy.response.headers['Content-Type'] = 'text/html; charset=utf-8'
         return body.encode('utf-8')
 
-    @require_login
+    @require_login(tech_export=True)
     @cherrypy.expose
     def log_download_csv(self, session_id=None, tz_offset=None):
         import sqlite3, csv, io, json
@@ -3204,7 +3322,7 @@ class App:
         cherrypy.response.headers['Content-Disposition'] = f'attachment; filename=session_{sid}.csv'
         return data.encode('utf-8')
 
-    @require_login
+    @require_login(tech_export=True)
     @cherrypy.expose
     def log_download_geojson(self, session_id=None, tz_offset=None):
         import sqlite3, json
@@ -3372,7 +3490,7 @@ class App:
         cherrypy.response.headers['Content-Disposition'] = f'attachment; filename=session_{sid}.geojson'
         return data.encode('utf-8')
     
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     @slow(0.25)
     def log_view(self, session_id=None):
@@ -3390,6 +3508,7 @@ class App:
         if not row:
             raise cherrypy.HTTPRedirect("/logs_ui?msg=Session%20not%20found")
         s_id, s_dev, s_host, s_disp, s_start, s_end, s_title = row
+        is_viewer = _is_viewer()
 
         # Resolve devices.id from host to allow /data ping (keeps LOGGER.observe_payload alive during follow-live)
         dev_row_id = None
@@ -3434,6 +3553,10 @@ class App:
         esc_page = esc(page_title)
         esc_start = esc(_fmt_ts(s_start))
         esc_end = (esc(_fmt_ts(s_end)) if s_end else 'live')
+        download_link = '' if is_viewer else (
+            f'<a id="dlJsonBtn" class="btn btn-outline-primary" href="/log_download?session_id={s_id}"'
+            f' download="session_{s_id}.json">Download JSON</a>'
+        )
 
         body = """
         <!doctype html>
@@ -3480,7 +3603,7 @@ class App:
               </div>
               <div>
                 <a class="btn btn-outline-secondary me-2" href="/logs_ui">← Sessions</a>
-                <a id="dlJsonBtn" class="btn btn-outline-primary" href="/log_download?session_id=""" + str(s_id) + """" download="session_""" + str(s_id) + """.json">Download JSON</a>
+                """ + download_link + """
               </div>
             </div>
             <script>
@@ -3624,8 +3747,8 @@ class App:
             <script>
             (async function() {
               const sid = """ + str(s_id) + """;
-              const deviceRowId = """ + (str(dev_row_id) if 'dev_row_id' in locals() and dev_row_id is not None else 'null') + """;
-              const res = await fetch('/log_download?session_id=' + sid);
+              const deviceRowId = """ + (str(dev_row_id) if not is_viewer and dev_row_id is not None else 'null') + """;
+              const res = await fetch('/session_samples?session_id=' + sid);
               if (!res.ok) {
                 alert('Failed to load session JSON');
                 return;
@@ -3956,7 +4079,7 @@ function appendSample(i){
 
 async function repoll(){
   try{
-    const r = await fetch('/log_download?session_id=' + sid);
+    const r = await fetch('/session_samples?session_id=' + sid);
     if (!r.ok) return;
     const d = await r.json();
     const incoming = d.samples || [];
@@ -4292,7 +4415,7 @@ async function repoll(){
             c.execute("UPDATE live_session SET title=? WHERE id=?", (title if title else None, sid))
         raise cherrypy.HTTPRedirect("/logs_ui?msg=Title%20saved")
     
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def session_events(self, session_id=None):
         import json
@@ -4326,7 +4449,7 @@ async function repoll(){
         events = [{"ts": r[0], "node": r[1], "level": r[2], "message": r[3]} for r in rows]
         return json.dumps({"ok": True, "events": events}).encode("utf-8")
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def log_pdf(self, session_id=None, tz_offset=None):
         import io
@@ -4812,7 +4935,7 @@ async function repoll(){
         raise cherrypy.HTTPRedirect('/gateway_geoip?msg=Cleared')
 
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def geoip_all(self):
         """Return all saved IP coordinates as a JSON dict {ip: {lat,lng,label}}."""
@@ -4871,7 +4994,7 @@ async function repoll(){
         raise cherrypy.HTTPRedirect(
             f'/gateway_route?host={host}&route_id={route_id}&tab=tabReports&msg=Report+created')
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_reports_json(self, host=None, route_id=None):
         """Return list of report sessions for a route with sample/event counts."""
@@ -4917,7 +5040,7 @@ async function repoll(){
         raise cherrypy.HTTPRedirect(
             f'/gateway_route?host={host}&route_id={route_id}&tab=tabReports')
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_report_pdf(self, report_id=None, tz_offset=None):
         """Generate a PDF report for a SRT report session.
@@ -5324,7 +5447,7 @@ async function repoll(){
         raise cherrypy.HTTPRedirect(
             f'/gateway_route?host={host}&route_id={route_id}&tab=tabReports')
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def gateway_slack_status(self, host=None):
         import json as _j
@@ -5347,7 +5470,7 @@ async function repoll(){
         return _j.dumps({"configured": True, "paused": paused}).encode("utf-8")
 
 
-    @require_login
+    @require_login(viewer_read=True)
     @cherrypy.expose
     def slack_status(self, device_id=None):
         import json

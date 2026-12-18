@@ -112,10 +112,20 @@ You can also specify port, name, max_streamhubs thru the following environment v
 To enable one viewer login, set both `SP_VIEWER_USER` and `SP_VIEWER_PASSWORD`
 in the server environment. Admin credentials remain configured as before. If
 both logins have the same username and password, the admin login takes precedence.
-The viewer session list hides JSON, CSV, GeoJSON, Stop, Delete, Import session,
-and Purge all. The dashboards also hide device-management links and the Devices
-and Settings tabs. This is a UI convenience, not server-side authorization or
-access control.
+Viewers can monitor StreamHub and SRT Gateway from cached poller data and view
+recorded sessions and events. The live session list shows the PDF button only
+to admins; gateway report PDF controls are unchanged. The server
+denies viewer access to management endpoints, raw device configuration, and
+JSON, CSV, and GeoJSON export endpoints. Viewer monitoring pages still receive
+the data they display, so read-only access does not prevent copying that data.
+
+For a separate export-capable login, set both `SP_TECH_USER` and
+`SP_TECH_PASSWORD`. The username must differ from the admin and viewer
+usernames. This role has the viewer's read-only access plus JSON, CSV, and
+GeoJSON session exports; it cannot manage devices or sessions.
+On gateways with `scripts/streampilot-tech` installed, run
+`sudo streampilot-tech PORT` to manage this login. Restart the instance when
+safe to apply changes.
 
 The app will be available at [http://localhost:5555](http://localhost:5555).
 

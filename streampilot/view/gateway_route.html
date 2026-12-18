@@ -110,11 +110,13 @@ Copyright (C) 2026 Alexandre Licinio
 <div id="tabReports" class="tab-pane card rounded-top-0 border-top-0 d-none">
   <div class="card-header d-flex justify-content-between align-items-center py-2">
     <span class="fw-semibold small">Reports</span>
+    % if not is_viewer:
     <button class="btn btn-sm btn-primary" type="button" data-bs-toggle="collapse"
             data-bs-target="#newReportForm">+ New report</button>
+    % endif
   </div>
 
-  <!-- New report form -->
+  % if not is_viewer:
   <div class="collapse" id="newReportForm">
     <div class="card-body border-bottom bg-body-tertiary">
       <form method="post" action="/gateway_report_create" class="row g-2 align-items-end"
@@ -141,6 +143,7 @@ Copyright (C) 2026 Alexandre Licinio
       </form>
     </div>
   </div>
+  % endif
 
   <!-- Reports list -->
   <div class="card-body p-0">
@@ -526,8 +529,11 @@ function doUpdateMap(data){
   var dbgEl=document.getElementById('mapDbg');
   if(dbgEl) dbgEl.innerHTML=
     '📍 Src: '+(srcIp||'<span style="color:#aaa">—</span>')+'<br>'+
-    '👥 Clients: '+(allClients.map(function(c){return c.ip;}).filter(Boolean).join('<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;')||'<span style="color:#aaa">none</span>')+'<br>'+
-    '<a href="/gateway_geoip" style="color:#7cf;font-size:9px">✏ edit coordinates</a>';
+    '👥 Clients: '+(allClients.map(function(c){return c.ip;}).filter(Boolean).join('<br>&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;')||'<span style="color:#aaa">none</span>')
+    % if not is_viewer:
+    +'<br><a href="/gateway_geoip" style="color:#7cf;font-size:9px">✏ edit coordinates</a>'
+    % endif
+    ;
 
   // Source marker
   if(srcIp) geo(srcIp,function(g){
@@ -791,13 +797,16 @@ function loadReports(){
           +'<td><span class="badge text-bg-secondary">'+r.event_count+'</span></td>'
           +'<td>'
           +'<a class="btn btn-sm btn-outline-dark me-1" href="/gateway_report_pdf?report_id='+r.id+'&tz_offset='+new Date().getTimezoneOffset()+'" target="_blank">PDF</a>'
+          % if not is_viewer:
           +'<form method="post" action="/gateway_report_delete" class="d-inline"'
           +' onsubmit="return confirm(\'Delete this report?\')">'
           +'<input type="hidden" name="report_id" value="'+r.id+'">'
           +'<input type="hidden" name="host" value="'+HOST+'">'
           +'<input type="hidden" name="route_id" value="'+ROUTE_ID+'">'
           +'<button class="btn btn-sm btn-outline-danger" type="submit">Delete</button>'
-          +'</form></td>'
+          +'</form>'
+          % endif
+          +'</td>'
           +'</tr>';
       }).join('');
     }).catch(function(){});
