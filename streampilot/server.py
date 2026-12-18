@@ -810,10 +810,15 @@ def _persist_logs(host: str, entries: list):
             except Exception:
                 pass
 
+def _is_viewer():
+    return getattr(cherrypy, 'session', {}).get('role') == 'viewer'
+
+
 def render(tpl, **ctx):
     client, status = _get_client_status()
     ctx.setdefault('client', client)
     ctx.setdefault('status', status)
+    ctx['is_viewer'] = _is_viewer()
     # Provide MAX_STREAMHUB (default 1) and a device_count to all templates
     limit_env = os.getenv('MAX_STREAMHUB')
     try:
@@ -832,6 +837,16 @@ def render(tpl, **ctx):
 
 
 
+_THEME_ASSETS = '<script src="/static/theme.js"></script><link href="/static/theme.css" rel="stylesheet">'
+_THEME_SWITCH = (
+    '<div class="d-flex justify-content-end px-3 py-2">'
+    '<div class="form-check form-switch mb-0">'
+    '<input class="form-check-input" type="checkbox" role="switch" id="themeSwitch">'
+    '<label class="form-check-label" for="themeSwitch">Dark mode</label>'
+    '</div></div>'
+)
+
+
 def _gw_page(title: str, body_content: str, user=None) -> bytes:
     """Minimal HTML wrapper for SRT Gateway pages (no Mako dependency)."""
     u = (user or {}).get('username', '')
@@ -840,7 +855,7 @@ def _gw_page(title: str, body_content: str, user=None) -> bytes:
         "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css' rel='stylesheet'>"
         "<title>" + title + " — StreamPilot</title>"
-        "</head><body>"
+        + _THEME_ASSETS + "</head><body>" + _THEME_SWITCH +
         "<nav class='navbar navbar-expand-lg bg-body-tertiary border-bottom mb-3'>"
         "<div class='container-fluid'>"
         "<a class='navbar-brand fw-bold' href='/'>StreamPilot</a>"
@@ -1412,15 +1427,19 @@ class App:
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+  {_THEME_ASSETS}
   <title>StreamPilot — Login</title>
   <style>
-    body {{ background-color: #f0f4f8; display: flex; flex-direction: column; min-height: 100vh; margin: 0; }}
+    body {{ display: flex; flex-direction: column; min-height: 100vh; margin: 0; }}
+    [data-bs-theme="light"] body {{ background-color: #f0f4f8; }}
     .login-wrap {{ flex: 1; display: flex; align-items: center; justify-content: center; }}
-    .login-card {{ width: 100%; max-width: 380px; padding: 2.5rem; background: #fff; border-radius: 12px; box-shadow: 0 4px 24px rgba(0,0,0,.10); }}
+    .login-card {{ width: 100%; max-width: 380px; padding: 2.5rem; background: var(--bs-tertiary-bg); border-radius: 12px; box-shadow: 0 4px 24px rgba(0,0,0,.10); }}
+    [data-bs-theme="light"] .login-card {{ background: var(--bs-body-bg); }}
     .login-logo {{ display: block; max-width: 200px; margin: 0 auto 1.5rem; }}
   </style>
 </head>
 <body>
+  {_THEME_SWITCH}
   <div class="login-wrap">
     <div class="login-card">
       <img src="/static/StreamPilot.png" alt="StreamPilot" class="login-logo">
@@ -1449,10 +1468,18 @@ class App:
     @cherrypy.expose
     def login_post(self, username='', password=''):
         expected_user, expected_pass = _get_credentials()
-        if username.strip() == expected_user and password == expected_pass:
-            cherrypy.session['username'] = username.strip()
-            raise cherrypy.HTTPRedirect('/')
-        raise cherrypy.HTTPRedirect('/login?msg=error')
+        username = username.strip()
+        viewer_user = (os.getenv('SP_VIEWER_USER') or '').strip()
+        viewer_pass = os.getenv('SP_VIEWER_PASSWORD') or ''
+        if username == expected_user and password == expected_pass:
+            role = 'admin'
+        elif viewer_user and viewer_pass and username == viewer_user and password == viewer_pass:
+            role = 'viewer'
+        else:
+            raise cherrypy.HTTPRedirect('/login?msg=error')
+        cherrypy.session['username'] = username
+        cherrypy.session['role'] = role
+        raise cherrypy.HTTPRedirect('/')
 
 
     # ── SRT Gateway endpoints ─────────────────────────────────────────────────
@@ -1723,7 +1750,7 @@ class App:
             '.bd-callout-info{border-left-color:#0d6efd;background:rgba(13,110,253,.06);}'
             '</style>'
             '<title>SRT Gateway Logs — StreamPilot</title>'
-            '</head><body class="p-3">'
+            + _THEME_ASSETS + '</head><body class="p-3">' + _THEME_SWITCH +
             '<div class="d-flex justify-content-between align-items-center mb-3">'
             '<h1 class="h4 m-0">SRT Gateway — Route Logs</h1>'
             '<a class="btn btn-outline-secondary" href="/gateway_dashboard">← SRT Gateway</a>'
@@ -1814,7 +1841,7 @@ class App:
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">'
             '<title>Events — ' + esc(rname) + ' — StreamPilot</title>'
-            '</head><body class="p-4">'
+            + _THEME_ASSETS + '</head><body class="p-4">' + _THEME_SWITCH +
             '<div class="d-flex justify-content-between align-items-center mb-3">'
             '<div class="d-flex align-items-center gap-2">'
             '<a href="/gateway_logs" class="btn btn-outline-secondary btn-sm">← Logs</a>'
@@ -2228,14 +2255,18 @@ class App:
         - Inserts all per-tick samples; expands links[] into individual rows.
         """
         import json, sqlite3
-        # GET -> simple upload form
-        if cherrypy.request.method.upper() != 'POST':
-            return ("""
+        def import_page(error=''):
+            error_html = f'<p class="alert alert-danger" role="alert">{error}</p>' if error else ''
+            return f"""
             <!doctype html><html><head><meta charset='utf-8'>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
             <link href='https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css' rel='stylesheet'>
+            {_THEME_ASSETS}
             <title>Import session</title></head><body class='p-4'>
+            {_THEME_SWITCH}
             <div class='container' style='max-width:560px'>
               <h1 class='h5 mb-3'>Import session (JSON)</h1>
+              {error_html}
               <div class='alert alert-info small'>Select a JSON file generated by <code>/log_download</code> (single session).</div>
               <form method='post' enctype='multipart/form-data'>
                 <input class='form-control mb-2' type='file' name='file' accept='application/json,.json' required>
@@ -2243,16 +2274,19 @@ class App:
                 <a class='btn btn-outline-secondary ms-2' href='/logs_ui'>Cancel</a>
               </form>
             </div></body></html>
-            """).encode('utf-8')
+            """.encode('utf-8')
+
+        if cherrypy.request.method.upper() != 'POST':
+            return import_page()
 
         # POST -> handle upload
         up = params.get('file')
         if not up or not hasattr(up, 'file'):
-            return b"<html><body><p>Missing file</p><a href='/log_import'>Back</a></body></html>"
+            return import_page('Missing file')
         try:
             payload = json.load(up.file)
         except Exception:
-            return b"<html><body><p>Invalid JSON</p><a href='/log_import'>Back</a></body></html>"
+            return import_page('Invalid JSON')
 
         sess = (payload or {}).get("session") or {}
         samples = (payload or {}).get("samples") or []
@@ -2510,7 +2544,9 @@ class App:
             '<meta name="viewport" content="width=device-width,initial-scale=1">',
             '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">',
             '<title>Health</title>',
+            _THEME_ASSETS,
             '</head><body class="p-3">',
+            _THEME_SWITCH,
             '<div class="d-flex justify-content-between align-items-center mb-3">',
             '<h1 class="h5 m-0">Health</h1>',
             '<div>',
@@ -2914,6 +2950,7 @@ class App:
     def logs_ui(self, msg=None):
         # Simple HTML page to list sessions and offer downloads/purge
         import sqlite3, html
+        is_viewer = _is_viewer()
         with connect_db() as c:
             # Ensure 'title' column exists (migration-safe)
             cols = {r[1] for r in c.execute("PRAGMA table_info(live_session)").fetchall()}
@@ -2991,7 +3028,7 @@ class App:
 
             # Safe HTML for Stop button (only if session is still open)
             stop_btn = ''
-            if not end:
+            if not end and not is_viewer:
                 stop_btn = (
                     '<form class="d-inline ms-1" method="post" action="/log_stop" '
                     'onsubmit="return confirm(\'Stop this session now?\');">'
@@ -2999,6 +3036,20 @@ class App:
                     '<button class="btn btn-sm btn-warning" type="submit">Stop</button>'
                     '</form>'
                 )
+
+            admin_buttons = ''
+            delete_btn = ''
+            if not is_viewer:
+                admin_buttons = f"""
+                <a class="btn btn-sm btn-outline-primary" href="/log_download?session_id={sid}" download="session_{sid}.json">JSON</a>
+                <a class="btn btn-sm btn-outline-secondary ms-1" href="/log_download_csv?session_id={sid}">CSV</a>
+                <a class="btn btn-sm btn-outline-success ms-1" href="/log_download_geojson?session_id={sid}">GeoJSON</a>
+                """
+                delete_btn = f"""
+                <form class="d-inline ms-1" method="post" action="/log_delete" onsubmit="return confirm('Delete this session?');">
+                  <input type="hidden" name="session_id" value="{sid}">
+                  <button class="btn btn-sm btn-danger" type="submit">Delete</button>
+                </form>"""
 
             items.append(f"""
             <tr>
@@ -3019,18 +3070,19 @@ class App:
               </td>
               <td><div>{esc(_fmt_ts(end))}{' <span class="text-muted small">UTC</span>' if end else ''}</div><div class="text-muted small local-ts" data-utc="{esc(end) if end else ''}"></div></td>
               <td>
-                <a class="btn btn-sm btn-outline-primary" href="/log_download?session_id={sid}" download="session_{sid}.json">JSON</a>
-                <a class="btn btn-sm btn-outline-secondary ms-1" href="/log_download_csv?session_id={sid}">CSV</a>
-                <a class="btn btn-sm btn-outline-success ms-1" href="/log_download_geojson?session_id={sid}">GeoJSON</a>
+                {admin_buttons}
                 {'<a class="btn btn-sm btn-outline-danger ms-1" href="/log_pdf?session_id='+str(sid)+'">PDF</a>' if end else ''}
                 <a class="btn btn-sm btn-outline-dark ms-1" href="/log_view?session_id={sid}">View</a>
                 {stop_btn}
-                <form class="d-inline ms-1" method="post" action="/log_delete" onsubmit="return confirm('Delete this session?');">
-                  <input type="hidden" name="session_id" value="{sid}">
-                  <button class="btn btn-sm btn-danger" type="submit">Delete</button>
-                </form>
+                {delete_btn}
               </td>
             </tr>""")
+
+        manage_sessions = '' if is_viewer else """
+              <a class="btn btn-outline-primary me-2" href="/log_import">Import session</a>
+              <form class="d-inline" method="post" action="/log_purge" onsubmit="return confirm('Purge all logs? This cannot be undone.');">
+                <button class="btn btn-danger">Purge all</button>
+              </form>"""
 
         body = f"""
         <!doctype html>
@@ -3044,16 +3096,15 @@ class App:
             .bd-callout-info{{border-left-color:#0d6efd;background:rgba(13,110,253,.06);}} /* light primary */
           </style>
           <title>Live sessions</title>
+          {_THEME_ASSETS}
         </head>
         <body class="p-3">
+          {_THEME_SWITCH}
           <div class="d-flex justify-content-between align-items-center mb-3">
             <h1 class="h4 m-0">Live sessions</h1>
             <div>
               <a class="btn btn-outline-secondary me-2" href="/">← Back to dashboard</a>
-              <a class="btn btn-outline-primary me-2" href="/log_import">Import session</a>
-              <form class="d-inline" method="post" action="/log_purge" onsubmit="return confirm('Purge all logs? This cannot be undone.');">
-                <button class="btn btn-danger">Purge all</button>
-              </form>
+              {manage_sessions}
             </div>
           </div>
           {('<div class="alert alert-info">'+esc(msg)+'</div>' if msg else '')}
@@ -3404,6 +3455,7 @@ class App:
             <meta name="viewport" content="width=device-width,initial-scale=1">
             <title>""" + esc_page + """</title>
             <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
+            """ + _THEME_ASSETS + """
             <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
             <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
             <style>
@@ -3427,6 +3479,7 @@ class App:
             </style>
         </head>
         <body class="p-3">
+            """ + _THEME_SWITCH + """
             <div class="d-flex align-items-center justify-content-between mb-2">
               <div>
                 <h1 class="h5 m-0">""" + esc_page + """</h1>
@@ -3673,7 +3726,7 @@ class App:
                     const ctx = chart.ctx;
                     const x = xScale.getPixelForValue(currentIndex);
                     ctx.save();
-                    ctx.strokeStyle = '#111';
+                    ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue('--bs-body-color').trim() || '#111';
                     ctx.lineWidth = 1;
                     ctx.setLineDash([4,3]);
                     ctx.beginPath();
@@ -4722,7 +4775,7 @@ async function repoll(){
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             '<link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">'
             '<title>GeoIP — StreamPilot</title>'
-            '</head><body class="p-4">'
+            + _THEME_ASSETS + '</head><body class="p-4">' + _THEME_SWITCH +
             '<div class="d-flex justify-content-between align-items-center mb-3">'
             '<h1 class="h4 m-0">GeoIP — Manual coordinates</h1>'
             '<a class="btn btn-outline-secondary" href="/gateway_dashboard">← SRT Gateway</a>'
@@ -5517,7 +5570,9 @@ async function repoll(){
           <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
           <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css" rel="stylesheet">
           <title>Settings — StreamPilot</title>
+          {_THEME_ASSETS}
         </head><body class="p-3">
+          {_THEME_SWITCH}
           <div class="d-flex justify-content-between align-items-center mb-3">
             <h1 class="h4 m-0">Settings</h1>
             <a class="btn btn-outline-secondary" href="/">← Dashboard</a>
