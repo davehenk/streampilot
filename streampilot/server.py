@@ -2985,34 +2985,9 @@ class App:
             hhmmss = f"{h:02d}:{m:02d}:{s:02d}"
             return f"{sign}{d}d {hhmmss}" if d else f"{sign}{hhmmss}"
 
-        def _fmt_ts(x):
-            try:
-                dt = _parse_iso(x)
-                if dt:
-                    return dt.strftime("%Y-%m-%d %H:%M:%S")
-            except Exception:
-                pass
-            s = '' if x is None else str(x)
-            return s[:19].replace('T', ' ')
-
-        def _day_label(ts):
-            dt = _parse_iso(ts)
-            return dt.date().isoformat() if dt else 'Unknown date'
-
         items = []
-        current_day = None
         for r in rows:
             sid, dev_id, dev_host, key, idx, ident, disp, start, end, title = r
-
-            # insert day divider when day changes (based on Started)
-            day_lbl = _day_label(start)
-            if day_lbl != current_day:
-                items.append(
-                    f'<tr><td colspan="11" class="p-0">'
-                    f'<div class="bd-callout bd-callout-info w-100 mb-2" role="separator">{esc(day_lbl)}</div>'
-                    f'</td></tr>'
-                )
-                current_day = day_lbl
 
             # compute duration
             dur_txt = ''
@@ -3052,14 +3027,14 @@ class App:
                 </form>"""
 
             items.append(f"""
-            <tr>
+            <tr class="session-row">
               <td>{sid}</td>
               <td>{esc(dev_id)}</td>
               <td>{esc(dev_host)}</td>
               <td>{esc(idx)}</td>
               <td>{esc(ident)}</td>
               <td>{esc(disp)}</td>
-              <td><div>{esc(_fmt_ts(start))} <span class="text-muted small">UTC</span></div><div class="text-muted small local-ts" data-utc="{esc(start) if start else ''}"></div></td>
+              <td class="local-ts session-start" data-utc="{esc(start) if start else ''}"></td>
               <td>{esc(dur_txt)}</td>
               <td>
                 <form class="d-flex" method="post" action="/log_rename">
@@ -3068,10 +3043,10 @@ class App:
                   <button class="btn btn-sm btn-outline-success" type="submit">Save</button>
                 </form>
               </td>
-              <td><div>{esc(_fmt_ts(end))}{' <span class="text-muted small">UTC</span>' if end else ''}</div><div class="text-muted small local-ts" data-utc="{esc(end) if end else ''}"></div></td>
+              <td class="local-ts" data-utc="{esc(end) if end else ''}"></td>
               <td>
                 {admin_buttons}
-                {'<a class="btn btn-sm btn-outline-danger ms-1" href="/log_pdf?session_id='+str(sid)+'">PDF</a>' if end else ''}
+                {'<a class="btn btn-sm btn-outline-danger ms-1" href="/log_pdf?session_id='+str(sid)+'">PDF</a>' if end and not is_viewer else ''}
                 <a class="btn btn-sm btn-outline-dark ms-1" href="/log_view?session_id={sid}">View</a>
                 {stop_btn}
                 {delete_btn}
@@ -3108,6 +3083,7 @@ class App:
             </div>
           </div>
           {('<div class="alert alert-info">'+esc(msg)+'</div>' if msg else '')}
+          <noscript><div class="alert alert-warning">Enable JavaScript to display local session times.</div></noscript>
           <div class="table-responsive">
             <table class="table table-sm align-middle">
               <thead>
@@ -3118,10 +3094,10 @@ class App:
                   <th>Input</th>
                   <th>Identifier</th>
                   <th>Display name</th>
-                  <th>Started <span class="text-muted small fw-normal">(UTC + local)</span></th>
+                  <th>Started <span class="text-muted small fw-normal">(local time)</span></th>
                   <th>Duration</th>
                   <th>Title</th>
-                  <th>Ended <span class="text-muted small fw-normal">(UTC + local)</span></th>
+                  <th>Ended <span class="text-muted small fw-normal">(local time)</span></th>
                   <th>Download</th>
                 </tr>
               </thead>
@@ -3138,20 +3114,32 @@ class App:
                      pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds());
             }}
             var tzMin = new Date().getTimezoneOffset();
-            var tzLabel = (function(){{
-              var off = -tzMin;
-              var sign = off >= 0 ? '+' : '-';
-              var abs = Math.abs(off);
-              return 'UTC' + sign + pad(Math.floor(abs/60)) + ':' + pad(abs%60);
-            }})();
             document.querySelectorAll('.local-ts').forEach(function(el){{
               var iso = el.getAttribute('data-utc');
               if (!iso) return;
               var s = iso.length >= 19 ? iso.substring(0,19) : iso;
               if (s.indexOf('T') < 0) s = s.replace(' ','T');
               var d = new Date(s + 'Z');
-              if (isNaN(d.getTime())) return;
-              el.textContent = fmtLocal(d) + ' ' + tzLabel;
+              if (isNaN(d.getTime())) {{ el.textContent = 'Invalid timestamp'; return; }}
+              el.textContent = fmtLocal(d);
+            }});
+            var currentDay = null;
+            document.querySelectorAll('.session-row').forEach(function(row){{
+              var start = row.querySelector('.session-start').textContent;
+              var day = /^\\d{{4}}-\\d{{2}}-\\d{{2}}/.test(start) ? start.slice(0,10) : 'Unknown date';
+              if (day === currentDay) return;
+              currentDay = day;
+              var divider = document.createElement('tr');
+              var cell = document.createElement('td');
+              var label = document.createElement('div');
+              cell.colSpan = 11;
+              cell.className = 'p-0';
+              label.className = 'bd-callout bd-callout-info w-100 mb-2';
+              label.setAttribute('role', 'separator');
+              label.textContent = day;
+              cell.appendChild(label);
+              divider.appendChild(cell);
+              row.parentNode.insertBefore(divider, row);
             }});
             // Add tz_offset to download links so server-side exports include local time
             document.querySelectorAll('a[href^="/log_download"], a[href^="/log_pdf"]').forEach(function(a){{

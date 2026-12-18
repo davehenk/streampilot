@@ -74,7 +74,9 @@ class ViewerRoleTests(unittest.TestCase):
                                  'action="/log_stop"', 'action="/log_delete"',
                                  'href="/log_import"', 'action="/log_purge"'):
                         self.assertEqual(path in body, role != "viewer", path)
-                    self.assertIn('href="/log_pdf?session_id=2"', body)
+                    self.assertEqual('href="/log_pdf?session_id=2"' in body, role != "viewer")
+                    self.assertIn('class="local-ts session-start" data-utc="2026-01-01T00:00:00"', body)
+                    self.assertNotIn("(UTC + local)", body)
 
     def test_dashboard_management_controls_for_viewer_and_admin(self):
         device = {"id": 1, "name": "Device", "host": "host", "port": 443}
