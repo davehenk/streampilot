@@ -3408,6 +3408,19 @@ class App:
             <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
             <style>
               #map { height: 70vh; }
+              .session-panels { display:flex; align-items:stretch; --map-width:50%; }
+              .session-map { flex:0 0 calc(var(--map-width) - 6px); min-width:0; }
+              .session-metrics { flex:1; min-width:0; }
+              .panel-divider { flex:0 0 12px; cursor:col-resize; touch-action:none; }
+              .panel-divider::after { content:''; display:block; width:3px; height:100%; margin:auto; background:var(--bs-border-color); }
+              .panel-divider:focus-visible { outline:2px solid #0d6efd; outline-offset:-2px; }
+              .metric-chart { height:clamp(120px, 17vh, 220px); position:relative; }
+              @media (max-width:767px) {
+                .session-panels { display:block; }
+                .panel-divider { display:none; }
+                .session-metrics { margin-top:1rem; }
+                #map { height:50vh; }
+              }
               .badge-link { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
               .legend-box span { display:inline-block; width:12px; height:12px; border-radius:2px; margin-right:6px; }
               .dash-swatch { display:inline-block; width:24px; height:0; border-top:3px dashed #ff0000; margin-right:6px; vertical-align:middle; }
@@ -3454,8 +3467,6 @@ class App:
               }
             })();
             </script>
-
-<div id="map" class="mb-3 border rounded"></div>
 
             <div class="row g-3">
               <div class="col-md-8">
@@ -3505,10 +3516,13 @@ class App:
               <div id="linkBadges" class="small"></div>
             </div>
             
-            <div class="mt-4">
-              <div class="d-flex justify-content-between align-items-center mb-2">
+            <div class="session-panels mt-4" id="sessionPanels">
+              <div class="session-map"><div id="map" class="border rounded"></div></div>
+              <div class="panel-divider" id="panelDivider" role="separator" aria-label="Resize map and charts" aria-controls="map" aria-orientation="vertical" aria-valuemin="25" aria-valuemax="75" aria-valuenow="50" tabindex="0"></div>
+              <div class="session-metrics">
+              <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
                 <h2 class="h6 m-0">Link metrics</h2>
-                <div class="d-flex align-items-center gap-2">
+                <div class="d-flex flex-wrap align-items-center gap-2">
                   <small class="text-muted me-2">updates with timeline & follow live</small>
                   <div id="linkFilter" class="btn-group btn-group-sm" role="group" aria-label="Filter links">
                     <!-- checkboxes will be injected here by JS -->
@@ -3520,24 +3534,52 @@ class App:
                 </div>
               </div>
               <div class="row g-3">
-                <div class="col-12">
+                <div class="col-12 metric-chart">
                   <canvas id="chartBitrate" height="30"></canvas>
                 </div>
-                <div class="col-12">
+                <div class="col-12 metric-chart">
                   <canvas id="chartOWD" height="30"></canvas>
                 </div>
-                <div class="col-12">
+                <div class="col-12 metric-chart">
                   <canvas id="chartLoss" height="30"></canvas>
                 </div>
-                <div class="col-12">
+                <div class="col-12 metric-chart">
                   <canvas id="chartDrops" height="30"></canvas>
                 </div>
+              </div>
               </div>
             </div>
 
             """ + _events_timeline_html + """
 
             <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+            <script>
+            (function() {
+              const panels = document.getElementById('sessionPanels');
+              const divider = document.getElementById('panelDivider');
+              function setWidth(value) {
+                const width = Math.max(25, Math.min(75, value));
+                panels.style.setProperty('--map-width', width + '%');
+                divider.setAttribute('aria-valuenow', String(Math.round(width)));
+                panels.dispatchEvent(new Event('panelsresize'));
+              }
+              divider.addEventListener('pointerdown', function(event) {
+                if (event.button !== 0) return;
+                divider.setPointerCapture(event.pointerId);
+                event.preventDefault();
+              });
+              divider.addEventListener('pointermove', function(event) {
+                if (!divider.hasPointerCapture(event.pointerId)) return;
+                const rect = panels.getBoundingClientRect();
+                setWidth((event.clientX - rect.left) / rect.width * 100);
+              });
+              divider.addEventListener('keydown', function(event) {
+                if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                event.preventDefault();
+                setWidth(Number(divider.getAttribute('aria-valuenow')) + (event.key === 'ArrowLeft' ? -5 : 5));
+              });
+            })();
+            </script>
             <script>
             (async function() {
               const sid = """ + str(s_id) + """;
@@ -3664,19 +3706,19 @@ class App:
                 const chartRB = new Chart(ctxRB, {
                   type: 'line',
                   data: { labels: labels, datasets: buildDatasets(seriesRB) },
-                  options: { responsive: true, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'kb/s'}}, x:{display:false} } },
+                  options: { responsive: true, maintainAspectRatio:false, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'kb/s'}}, x:{display:false} } },
                   plugins: [cursorPlugin]
                 });
                 const chartOWD = new Chart(ctxOWD, {
                   type: 'line',
                   data: { labels: labels, datasets: buildDatasets(seriesOWD) },
-                  options: { responsive: true, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'OWD (ms)'}}, x:{display:false} } },
+                  options: { responsive: true, maintainAspectRatio:false, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'OWD (ms)'}}, x:{display:false} } },
                   plugins: [cursorPlugin]
                 });
                 const chartLOSS = new Chart(ctxLOSS, {
                   type: 'line',
                   data: { labels: labels, datasets: buildDatasets(seriesLOSS) },
-                  options: { responsive: true, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ min:0, max:100, title:{display:true, text:'Loss (%)'}}, x:{display:false} } },
+                  options: { responsive: true, maintainAspectRatio:false, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ min:0, max:100, title:{display:true, text:'Loss (%)'}}, x:{display:false} } },
                   plugins: [cursorPlugin]
                 });
                 const chartDROP = new Chart(ctxDROP, {
@@ -3685,7 +3727,7 @@ class App:
                     { label:'Dropped Video', data: dropsVideo, borderColor:'#dc3545', backgroundColor:'#dc3545', pointRadius:0, borderWidth:2 },
                     { label:'Dropped TS',    data: dropsTs,    borderColor:'#fd7e14', backgroundColor:'#fd7e14', pointRadius:0, borderWidth:2 }
                   ] },
-                  options: { responsive: true, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'Cumulative drops'}}, x:{display:false} } },
+                  options: { responsive: true, maintainAspectRatio:false, animation:false, plugins:{legend:{position:'top'}}, scales:{ y:{ title:{display:true, text:'Cumulative drops'}}, x:{display:false} } },
                   plugins: [cursorPlugin]
                 });
 
@@ -3718,6 +3760,8 @@ class App:
 
               // Build Leaflet map
               const map = L.map('map');
+              document.getElementById('sessionPanels').addEventListener('panelsresize', function() { map.invalidateSize(); });
+              if (window.ResizeObserver) new ResizeObserver(function() { map.invalidateSize(); }).observe(document.getElementById('map'));
               const osm = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '&copy; OpenStreetMap' });
               osm.addTo(map);
 
